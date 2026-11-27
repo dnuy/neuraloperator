@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 import warnings
 
 import torch
+import torch.nn.functional as F
 import numpy as np
 
 from .index_sets import HyperRectangleIndexSet, RadialIndexSet
@@ -126,46 +127,18 @@ class RegularGridFFT(SpectralTransform):
         )
         return x_fft, state
 
-    @staticmethod
-    def _resize_centered(x_fft, dims, old_sizes, new_sizes):
-        """Zero-pad or crop a centred (fftshifted) spectrum to a new grid size, symmetrically.
-
-        After fftshift frequency 0 sits at index n // 2. Keeping it at the centre (and every
-        frequency k at index n // 2 + k) is what makes the inverse FFT on the new grid the
-        trigonometric interpolation of the same coefficients. ``ifftn(..., s=N)`` instead pads
-        or crops at the end, which is only right for the standard (unshifted) layout; applied
-        after ``ifftshift`` of the *old* size it places frequency -k at N - n + ... wrong
-        positions, so that only the points shared with the input grid were correct.
-        A Nyquist coefficient of an even-sized input is kept on the negative side (not split).
-        """
-        if tuple(old_sizes) == tuple(new_sizes):
-            return x_fft
-        shape = list(x_fft.shape)
-        src = [slice(None)] * x_fft.ndim
-        dst = [slice(None)] * x_fft.ndim
-        for dim, n, N in zip(dims, old_sizes, new_sizes):
-            shape[dim] = N
-            lo = max(-(n // 2), -(N // 2))
-            hi = min(n - n // 2 - 1, N - N // 2 - 1)
-            src[dim] = slice(n // 2 + lo, n // 2 + hi + 1)
-            dst[dim] = slice(N // 2 + lo, N // 2 + hi + 1)
-        out = x_fft.new_zeros(shape)
-        out[tuple(dst)] = x_fft[tuple(src)]
-        return out
-
     def inverse_transform(self, out_fft, mode_sizes, state):
         mode_sizes = tuple(mode_sizes)
         if state.dims_to_fft_shift:
-            # Resize the centred spectrum along the shifted dimensions before un-shifting. The
-            # last dimension of a real FFT is not shifted (half spectrum, frequency 0 first):
-            # irfft(n=...) pads/crops it correctly at the end.
-            shifted = [state.fft_dims.index(d) for d in state.dims_to_fft_shift]
-            out_fft = self._resize_centered(
-                out_fft,
-                state.dims_to_fft_shift,
-                [state.mode_sizes[i] for i in shifted],
-                [mode_sizes[i] for i in shifted],
-            )
+            # The spectrum is centred (frequency 0 at index n // 2). To evaluate on a grid of
+            # another size, pad (or crop: negative padding) it symmetrically around the centre
+            # BEFORE un-shifting; ifftn(s=N) would pad at the end, which misplaces the negative
+            # frequencies. The last dim of a real FFT is not shifted; irfft(n=N) handles it.
+            pad = []
+            for dim, n, N in reversed(list(zip(state.fft_dims, state.mode_sizes, mode_sizes))):
+                shifted = dim in state.dims_to_fft_shift
+                pad += [N // 2 - n // 2, (N - N // 2) - (n - n // 2)] if shifted else [0, 0]
+            out_fft = F.pad(out_fft, pad)
             out_fft = torch.fft.ifftshift(out_fft, dim=state.dims_to_fft_shift)
 
         if self.complex_data:
