@@ -320,8 +320,14 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
             ranges = [torch.arange(-max_mode, max_mode + 1, dtype=torch.long)] * self._n_dim
             max_integer_radius = int(ceil(radius))
         n_dim = self._n_dim
-        grids = torch.meshgrid(*ranges, indexing="ij")
-        modes = torch.stack(grids, dim=-1).reshape(-1, n_dim)
+        if self.beta == 0:
+            grids = torch.meshgrid(*ranges, indexing="ij")
+            modes = torch.stack(grids, dim=-1).reshape(-1, n_dim)
+        else:
+            # candidates in the same (lexicographic) order as the meshgrid above, but built coordinate by
+            # coordinate with pruning, so the work grows with the size of the hyperbolic cross instead of
+            # (2 max_mode + 1)^n_dim; the exact criterion below is then applied to these candidates unchanged
+            modes = self._hyperbolic_cross_candidates(radius, max_mode)
 
         weights_tensor = torch.as_tensor(self.weights, dtype=torch.float64)
         if self.beta == 0:
@@ -355,6 +361,36 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
         else:
             modes = modes.reshape(0, n_dim)
         return modes, radius_starts
+
+    def _hyperbolic_cross_candidates(self, radius, max_mode):
+        """All k in [-max_mode, max_mode]^n_dim that can satisfy prod_j f_j(k_j) <= radius, with f_j(0) = 1 and
+        f_j(k) = |k|^beta / weights[j], in lexicographic order (first coordinate slowest, as meshgrid "ij").
+
+        A superset of the hyperbolic cross: a prefix (k_1..k_j) is kept while its product times the smallest
+        possible factor of the remaining coordinates (min(1, min_k f_i(k))) does not exceed radius by more than a
+        relative 1e-9, so floating-point rounding can never drop a mode that the exact criterion keeps."""
+        n_dim, beta = self._n_dim, self.beta
+        values = torch.arange(-max_mode, max_mode + 1, dtype=torch.long)
+        abs_v = torch.abs(values).to(torch.float64)
+        factors = []
+        for j in range(n_dim):
+            f = abs_v ** beta / self.weights[j]
+            factors.append(torch.where(abs_v == 0, torch.ones_like(f), f))
+        # smallest possible product of the coordinates j+1, ..., n_dim-1
+        min_rest = [1.0] * (n_dim + 1)
+        for j in range(n_dim - 1, -1, -1):
+            min_rest[j] = min_rest[j + 1] * min(1.0, float(factors[j].min()))
+        bound = radius * (1 + 1e-9)
+        prefix = torch.zeros(1, 0, dtype=torch.long)
+        product = torch.ones(1, dtype=torch.float64)
+        for j in range(n_dim):
+            # extend every prefix by every value (prefix-major, value-minor: keeps the lexicographic order)
+            new_product = product[:, None] * factors[j][None, :]                   # (n_prefix, n_values)
+            keep = new_product * min_rest[j + 1] <= bound
+            rows, cols = keep.nonzero(as_tuple=True)                              # row-major: ordered
+            prefix = torch.cat([prefix[rows], values[cols][:, None]], dim=1)
+            product = new_product[rows, cols]
+        return prefix
 
     def modes(self, device=None, radius=None):
         """Return stored hyperbolic-cross modes, optionally truncated by radius."""
