@@ -487,7 +487,19 @@ class Rank1LatticeFFT(SpectralTransform):
         if cached is not None:
             return cached
 
-        coefficients, keep = self._coefficients(modes, fft_size, device)
+        # positions h.z mod n for the lattice size n of the *input* (not the n given at construction), so that a
+        # layer can also be applied at another (embedded) lattice size, e.g. after a resolution change
+        if self.complex_data:
+            n_input = fft_size[0]
+        else:
+            # for real data fft_size = n // 2 + 1 does not determine n: only the construction size is supported
+            if tuple(fft_size) != tuple(self._fft_size_from_n(self.n)):
+                raise ValueError(
+                    f"Rank1LatticeFFT(n={self.n}) with real-valued data got an input of another size "
+                    f"(rfft size {fft_size[0]}); only n={self.n} is supported for real data"
+                )
+            n_input = self.n
+        coefficients, keep = self._coefficients(modes, fft_size, device, n=n_input)
         if isinstance(index_set, HyperRectangleIndexSet):
             max_n_modes_tensor = torch.as_tensor(
                 max_n_modes, device=device, dtype=torch.long
