@@ -13,15 +13,16 @@ Optimisations, introduced one at a time (each tested against SpectralConv, outpu
      (torch.bmm on (|A|, b, in) x (|A|, in, out)) instead of tensorly's einsum (which, via opt_einsum, issued
      several small copies per mode).
 
-Every configuration it does not optimise (real-valued data, slice selections of a hyperrectangle on the grid,
-separable or factorized weights, half/mixed precision, output on other points, resolution scaling) is passed on
+  3. the same path for a hyperrectangle on the grid (the standard FNO), so that an optimised grid FNO can be
+     compared with the optimised lattice/hyperbolic-cross variants.
+
+Every configuration it does not optimise (real-valued data, separable or factorized weights, half/mixed precision, output on other points, resolution scaling) is passed on
 to SpectralConv.forward unchanged.
 """
 from dataclasses import dataclass
 
 import torch
 
-from .index_sets import HyperRectangleIndexSet
 from .spectral_convolution import SpectralConv
 from .spectral_transforms import Rank1LatticeFFT, RegularGridFFT
 
@@ -34,7 +35,7 @@ class _Plan:
 
 
 class IndexedSpectralConv(SpectralConv):
-    """SpectralConv with an efficient forward pass for indexed (non-slice) mode selections."""
+    """SpectralConv with an efficient forward pass (complex data, dense weights, same input and output points)."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -43,8 +44,7 @@ class IndexedSpectralConv(SpectralConv):
     # ------------------------------------------------------------------ when the fast path applies
     def _fast_path(self, x, output_shape):
         t = self.spectral_transform
-        indexed = isinstance(t, Rank1LatticeFFT) or (
-            isinstance(t, RegularGridFFT) and not isinstance(self.index_set, HyperRectangleIndexSet))
+        indexed = isinstance(t, (Rank1LatticeFFT, RegularGridFFT))     # (a hyperrectangle on the grid included)
         same_points = output_shape is None or tuple(output_shape) == tuple(x.shape[2:])
         return (indexed and self.complex_data and t.complex_data and same_points
                 and self.resolution_scaling_factor is None and not self.separable
@@ -60,7 +60,15 @@ class IndexedSpectralConv(SpectralConv):
         t = self.spectral_transform
         sel = t.selection(index_set=self.index_set, fft_size=size, max_n_modes=self.max_n_modes,
                           true_n_modes=self.true_n_modes, separable=False, device=x.device)
-        idx = [i for i in sel.x_index[2:]]
+        # slice selections (a hyperrectangle on the grid) -> explicit index lists, enumerated in the same
+        # (row-major) order on the spectrum side and on the weight side
+        wdims = self.weight.tensor.shape[2:]
+        idx, w_idx = list(sel.x_index[2:]), list(sel.weight_index[2:])
+        if any(isinstance(i, slice) for i in idx + w_idx):
+            ax = [torch.arange(*i.indices(m), device=x.device) for i, m in zip(idx, size)]
+            wx = [torch.arange(*i.indices(m), device=x.device) for i, m in zip(w_idx, wdims)]
+            idx = [g.reshape(-1) for g in torch.meshgrid(*ax, indexing="ij")]
+            w_idx = [g.reshape(-1) for g in torch.meshgrid(*wx, indexing="ij")]
         if isinstance(t, RegularGridFFT):
             # SpectralConv indexes the fftshift-ed spectrum: shifted position p <-> frequency p - m//2 <-> m-periodic
             # position (p - m//2) mod m of the unshifted spectrum
@@ -71,8 +79,6 @@ class IndexedSpectralConv(SpectralConv):
             flat = idx[0]               # lattice: already the position in the (unshifted) 1D spectrum
         # weight index -> one flat index over the weight's mode dimensions (a hyperrectangle on the lattice has
         # 2D weights (in, out, m1, m2) indexed by mode coordinates; other index sets a 1D list)
-        wdims = self.weight.tensor.shape[2:]
-        w_idx = [i for i in sel.weight_index[2:]]
         w = torch.zeros_like(w_idx[0])
         for p, m in zip(w_idx, wdims):
             w = w * m + p
