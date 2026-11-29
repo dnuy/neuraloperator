@@ -9,6 +9,9 @@ Optimisations, introduced one at a time (each tested against SpectralConv, outpu
   1. selection on the *unshifted* spectrum with one precomputed flat index (frequency h of a size-m dimension
      at position h mod m): ``index_select`` / ``index_copy`` instead of fftshift + fancy indexing over several
      dimensions + ifftshift; the weights are not re-indexed when their index is the identity.
+  2. the contraction out[b,o,a] = sum_i x[b,i,a] w[i,o,a] as one batched matrix product over the modes
+     (torch.bmm on (|A|, b, in) x (|A|, in, out)) instead of tensorly's einsum (which, via opt_einsum, issued
+     several small copies per mode).
 
 Every configuration it does not optimise (real-valued data, slice selections of a hyperrectangle on the grid,
 separable or factorized weights, half/mixed precision, output on other points, resolution scaling) is passed on
@@ -92,7 +95,10 @@ class IndexedSpectralConv(SpectralConv):
         weight = self.weight.tensor.reshape(self.in_channels, self.out_channels, -1)     # view
         if plan.weight_index is not None:
             weight = weight.index_select(-1, plan.weight_index)
-        out_sel = self._contract(x_sel, weight, separable=False)                 # (b, out, |A|)
+        # out[b,o,a] = sum_i x[b,i,a] w[i,o,a]: batched over the modes a
+        # (contiguous operands: complex bmm on non-contiguous views copies every batch matrix separately)
+        out_sel = torch.bmm(x_sel.permute(2, 0, 1).contiguous(),
+                            weight.permute(2, 0, 1).contiguous()).permute(1, 2, 0)              # (b, out, |A|)
         out_fft = torch.zeros(b, self.out_channels, x_fft.shape[-1], device=x.device, dtype=out_sel.dtype)
         out_fft = out_fft.index_copy(-1, plan.flat_index, out_sel)
         out = torch.fft.ifftn(out_fft.reshape(b, self.out_channels, *size), norm=self.fft_norm, dim=dims)
