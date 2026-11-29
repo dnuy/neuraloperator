@@ -396,7 +396,7 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
         for j in range(self._n_dim):
             f = abs_v ** self.beta / self.weights[j]
             factors.append(torch.where(abs_v == 0, torch.ones_like(f), f))
-        return _recursive_candidates(radius, values, factors, "prod", self.order_weights)
+        return _recursive_candidates(radius, values, factors, self.order_weights)
 
     def modes(self, device=None, radius=None):
         """Return stored hyperbolic-cross modes, optionally truncated by radius."""
@@ -423,36 +423,33 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
         return half_width**self.beta / self.weights[0]
 
 
-# ----------------------------------------------------------------------------- weighted index sets (general r(h))
-def _recursive_candidates(radius, values, factors, combine="prod", order_weights=None, rel_tol=1e-9):
-    """Candidates for {k : r(k) <= radius}, r(k) = (combine_j factors[j][k_j]) / Gamma_{|supp k|}, built coordinate
-    by coordinate, in lexicographic order (first coordinate slowest), as a superset: a prefix is kept while the
-    smallest value it can still reach does not exceed radius by more than rel_tol (relative). The caller applies
-    the exact criterion to the result.
+# ----------------------------------------------------------------------------- hyperbolic cross candidates
+def _recursive_candidates(radius, values, factors, order_weights=None, rel_tol=1e-9):
+    """Candidates for {k : prod_j factors[j][k_j] / Gamma_{|supp k|} <= radius}, built coordinate by coordinate, in
+    lexicographic order (first coordinate slowest), as a superset: a prefix is kept while the smallest value it can
+    still reach does not exceed radius by more than rel_tol (relative). The caller applies the exact criterion.
 
-    values: (n_values,) the integer values of one coordinate; factors: one (n_values,) float64 tensor per
-    coordinate, with the neutral element of `combine` at value 0 (1 for "prod", 0 for "sum" and "max") and
-    nonnegative entries; order_weights: (Gamma_1, ..., Gamma_d) or None (Gamma_q = 0 excludes order q)."""
+    values: (n_values,) the integer values of one coordinate; factors: one (n_values,) nonnegative float64 tensor
+    per coordinate, 1 at value 0; order_weights: (Gamma_1, ..., Gamma_d) or None (Gamma_q = 0 excludes order q)."""
     n_dim = len(factors)
-    neutral = {"prod": 1.0, "sum": 0.0, "max": 0.0}[combine]
-    op = {"prod": torch.mul, "sum": torch.add, "max": torch.maximum}[combine]
-    # the smallest possible combined value of the coordinates j, ..., n_dim-1 (a coordinate may always be 0)
-    rest = [neutral] * (n_dim + 1)
+    # the smallest possible product of the coordinates j, ..., n_dim-1 (a coordinate may always be 0)
+    rest = [1.0] * (n_dim + 1)
     for j in range(n_dim - 1, -1, -1):
-        m = min(neutral, float(factors[j].min()))
-        rest[j] = {"prod": rest[j + 1] * m, "sum": rest[j + 1] + m, "max": max(rest[j + 1], m)}[combine]
+        rest[j] = rest[j + 1] * min(1.0, float(factors[j].min()))
     bound = radius * (1 + rel_tol)
     if order_weights is not None:
         gamma = (1.0,) + tuple(order_weights) + (0.0,) * (n_dim - len(order_weights))
         best_gamma = [[max(gamma[q:q + (n_dim - j) + 1]) for q in range(n_dim + 1)] for j in range(n_dim + 1)]
-    prefix = torch.zeros(1, 0, dtype=torch.long)
-    acc = torch.full((1,), neutral, dtype=torch.float64)
+    # the prefixes are kept as a tree (per coordinate: index of the parent prefix and the value), the candidates
+    # are only assembled at the end: O(d |candidates|) instead of copying every prefix at every coordinate
+    acc = torch.ones(1, dtype=torch.float64)
     support = torch.zeros(1, dtype=torch.long)
     nonzero_v = values != 0
+    parents, chosen = [], []
     for j in range(n_dim):
         # extend every prefix by every value (prefix-major, value-minor: keeps the lexicographic order)
-        new_acc = op(acc[:, None], factors[j][None, :])                        # (n_prefix, n_values)
-        reach = op(new_acc, torch.full_like(new_acc, rest[j + 1])) if combine != "prod" else new_acc * rest[j + 1]
+        new_acc = acc[:, None] * factors[j][None, :]                           # (n_prefix, n_values)
+        reach = new_acc * rest[j + 1]
         new_support = support[:, None] + nonzero_v[None, :].long()
         if order_weights is None:
             keep = reach <= bound
@@ -460,142 +457,142 @@ def _recursive_candidates(radius, values, factors, combine="prod", order_weights
             bg = torch.as_tensor(best_gamma[j + 1], dtype=torch.float64)[new_support]
             keep = (bg > 0) & (reach <= bound * bg)
         rows, cols = keep.nonzero(as_tuple=True)                              # row-major: ordered
-        prefix = torch.cat([prefix[rows], values[cols][:, None]], dim=1)
+        parents.append(rows); chosen.append(values[cols])
         acc = new_acc[rows, cols]
         support = new_support[rows, cols]
-    return prefix
-
-
-def weighted_index_set(radius, n_dim, combine="prod", cost=None, beta=1.0, weights=None, order_weights=None,
-                       max_value=10**6):
-    """Weighted index set {h in Z^d : r(h) <= radius} with
-
-        r(h) = ( combine_{j in supp h} cost(|h_j|) / weights[j] ) / Gamma_{|supp h|},
-
-    combine in {"prod", "sum", "max"}, cost(k) = k**beta by default (any nondecreasing, positive function of
-    k >= 1, vectorised), product weights `weights` (gamma_j, default 1) and order weights
-    `order_weights` = (Gamma_1, ..., Gamma_d) (default 1; Gamma_q = 0 excludes q nonzero entries). Then
-    r(h_1, ..., h_k, 0, ..., 0) = r(h_1, ..., h_k), which is what the recursive construction needs. Examples:
-      combine="prod", cost=k^(2 omega): the weighted hyperbolic cross of weighted Korobov spaces, with product,
-          order-dependent or POD weights rho_u = Gamma_{|u|} prod_{j in u} gamma_j;
-      combine="sum", cost=k: weighted total degree (weighted degree of exactness);
-      combine="max": weighted box (hyperrectangle).
-    Built coordinate by coordinate (work proportional to the size of the set, not (2m+1)^d). Returns an
-    ExplicitIndexSet, modes sorted by r (ties lexicographic), with the radii as attribute `radii`."""
-    weights = [1.0] * n_dim if weights is None else [float(w) for w in weights]
-    if len(weights) != n_dim:
-        raise ValueError("weights must have length n_dim")
-    if combine not in ("prod", "sum", "max"):
-        raise ValueError(combine)
-    cost = (lambda k: k ** beta) if cost is None else cost
-    neutral = 1.0 if combine == "prod" else 0.0
-    gmax = 1.0 if order_weights is None else max(1.0, max(float(g) for g in order_weights))
-    # the largest |h_j| that can occur: a single coordinate with all others 0 (for "prod" the others may also
-    # contribute factors < 1 when weights > 1: take that into account)
-    others = 1.0
-    if combine == "prod":
-        c1 = float(cost(torch.ones(1, dtype=torch.float64))[0])
-        others = min(1.0, c1 / max(weights)) ** (n_dim - 1)
-    k_max = 0
-    for k in range(1, max_value + 1):
-        ck = float(cost(torch.tensor([float(k)], dtype=torch.float64))[0])
-        if ck / max(weights) * (others if combine == "prod" else 1.0) > radius * gmax * (1 + 1e-9):
-            break
-        k_max = k
-    else:
-        raise ValueError("the cost does not grow beyond the radius: no finite index set")
-    values = torch.arange(-k_max, k_max + 1, dtype=torch.long)
-    abs_v = torch.abs(values).to(torch.float64)
-    c = cost(torch.where(abs_v == 0, torch.ones_like(abs_v), abs_v))
-    factors = [torch.where(abs_v == 0, torch.full_like(abs_v, neutral), c / w) for w in weights]
-    cand = _recursive_candidates(radius, values, factors, combine, order_weights)
-    # the exact criterion
-    idx = cand + k_max
-    f = torch.stack([factors[j][idx[:, j]] for j in range(n_dim)], dim=1) if n_dim else torch.zeros(len(cand), 0)
-    r = {"prod": lambda t: t.prod(dim=1), "sum": lambda t: t.sum(dim=1), "max": lambda t: t.amax(dim=1)}[combine](f)
-    if order_weights is not None:
-        gamma = torch.as_tensor((1.0,) + tuple(float(g) for g in order_weights) + (0.0,) * n_dim,
-                                dtype=torch.float64)[: n_dim + 1]
-        g = gamma[(cand != 0).sum(dim=1)]
-        r = torch.where(g > 0, r / torch.where(g > 0, g, torch.ones_like(g)), torch.full_like(r, float("inf")))
-    keep = r <= radius
-    cand, r = cand[keep], r[keep]
-    order = torch.sort(r, stable=True).indices                 # by radius; ties keep the lexicographic order
-    out = ExplicitIndexSet(cand[order])
-    out.radii = r[order]
+    out = torch.zeros(len(acc), n_dim, dtype=torch.long)
+    idx = torch.arange(len(acc))
+    for j in range(n_dim - 1, -1, -1):
+        out[:, j] = chosen[j][idx]
+        idx = parents[j][idx]
     return out
 
 
-# ----------------------------------------------------------------------------- lower sets from a given r(h)
-def lower_set(r, n_dim, radius, max_value=10**4, check=True, lattice=None, update=None):
-    """The index set {h in Z^d : r(h) <= radius} for a given, computable r.
+# ----------------------------------------------------------------------------- lower sets {h : r(h) <= R}
+class LowerSet(IndexSet):
+    """The index set {h in Z^d : r(h) <= radius} for a given monotone radius r, *without storing the modes*.
 
-    r is either
-      - a vectorised function, (N, n_dim) long tensor -> (N,) float tensor (it sees the whole vector h), or
-      - an *updatable* radius: an object with
-            initial()               -> state of the zero vector (a tensor, or a tuple of tensors, batch size 1),
-            extend(state, j, h_j)   -> state of the vectors with coordinate j set to h_j (all coordinates after
-                                       j still 0), for a batch of states and a (N,) long tensor h_j,
-            radius(state)           -> (N,) float tensor, r of those vectors;
-        then each evaluation costs O(1) instead of O(d) (e.g. `PODRadius`: product and support size).
-    update: True / False forces the updatable / the plain path (default: updatable if r has `extend`).
-    Weights inside r are themselves computable functions (e.g. POD weights rho_u = Gamma_{|u|} prod gamma_j).
+    r is an updatable radius, an object with
+        initial()              -> state of the zero vector (a tensor or a tuple of tensors, batch size 1),
+        extend(state, j, h_j)  -> states of the vectors with coordinate j set to h_j (coordinates after j still 0),
+                                  for a batch of states and a (N,) long tensor h_j,
+        radius(state)          -> (N,) float tensor;
+    weights inside r are computable functions (see PODRadius, TotalDegreeRadius, BoxRadius).
+    Condition: r(k) <= r(h) whenever |k_j| <= |h_j| for all j (a downward closed set); checked during the
+    construction.
 
-    Condition: r is monotone, r(k) <= r(h) whenever |k_j| <= |h_j| for all j, so the set is downward closed (a
-    lower set). Built coordinate by coordinate: every vector built so far (zeros in the remaining coordinates) is
-    extended by h_j = +1, +2, ... and -1, -2, ... until r exceeds the radius; at most about 3 d |set| evaluations.
-    The set is kept as a tree (parent index and value per coordinate), the n_dim-dimensional modes are only
-    assembled at the end: O(d |set|) work and memory for an updatable r.
+    The set is built coordinate by coordinate as a tree (parent and value per node), extending every node by
+    h_j = +-1, +-2, ... until r exceeds the radius: O(d |set|) work, at most ~3 d |set| evaluations of r. Stored:
+    the number of modes, their radii, and the FFT positions requested with `lattice=(z, n)` or `grid=shape`
+    (accumulated along the tree: h.z mod n, resp. the flat index of h mod shape in the unshifted spectrum; int32).
+    The modes themselves (d integers each) are regenerated by `modes()` only when needed (e.g. to build
+    derivative-based quantities once, in the same order), unless store_modes=True.
+    Order: by radius, ties in construction order (deterministic)."""
 
-    check: verify monotonicity along the construction (raises ValueError if r decreases when a coordinate grows).
-    lattice: optional (z, n); then the result also carries `positions` = h.z mod n (1D FFT positions of a rank-1
-    lattice). Returns an ExplicitIndexSet, modes sorted by r (ties lexicographic), with attribute `radii`."""
-    use_update = hasattr(r, "extend") if update is None else bool(update)
-    if use_update:
-        modes, radii = _lower_set_updatable(r, n_dim, radius, max_value, check)
-    else:
-        modes, radii = _lower_set_plain(r, n_dim, radius, max_value, check)
-    # sort lexicographically, then stably by r
-    if len(modes):
-        order = torch.argsort(modes[:, n_dim - 1], stable=True)
-        for j in range(n_dim - 2, -1, -1):
-            order = order[torch.argsort(modes[order, j], stable=True)]
-        modes, radii = modes[order], radii[order]
-        order = torch.sort(radii, stable=True).indices
-        modes, radii = modes[order], radii[order]
-    return _with_radii(ExplicitIndexSet(modes), radii, lattice)
+    def __init__(self, r, n_dim, radius, lattice=None, grid=None, store_modes=False, max_value=10**4):
+        self.r, self._n_dim, self.radius, self.max_value = r, int(n_dim), radius, max_value
+        self._positions = {}
+        targets = []
+        if lattice is not None:
+            targets.append(("lattice", tuple(int(v) for v in lattice[0]), int(lattice[1])))
+        if grid is not None:
+            targets.append(("grid", tuple(int(v) for v in grid), None))
+        rad, pos, modes = self._build(targets, assemble=store_modes)
+        self.order = torch.sort(rad, stable=True).indices
+        self.radii = rad[self.order]
+        self._n_modes = len(rad)
+        for t, p in zip(targets, pos):
+            self._positions[t] = p[self.order].to(torch.int32)
+        self._modes = None if modes is None else modes[self.order]
+
+    @property
+    def n_dim(self):
+        return self._n_dim
+
+    @property
+    def n_modes(self):
+        return self._n_modes
+
+    def modes(self, device=None, radius=None):
+        if radius is not None:
+            raise ValueError("LowerSet does not support radius selection")
+        if self._modes is not None:
+            return self._modes.to(device=device)
+        _, _, modes = self._build([], assemble=True)          # regenerate (same construction, same order)
+        return modes[self.order].to(device=device)
+
+    def lattice_positions(self, z, n):
+        """h.z mod n of the modes, in order (int64), without forming the modes if they are not stored."""
+        return self._target(("lattice", tuple(int(v) for v in z), int(n)))
+
+    def grid_positions(self, shape):
+        """flat index of (h_j mod shape_j)_j in the unshifted spectrum of that grid (row-major), in order (int64)."""
+        return self._target(("grid", tuple(int(v) for v in shape), None))
+
+    def _target(self, t):
+        if t not in self._positions:
+            _, pos, _ = self._build([t], assemble=False)
+            self._positions[t] = pos[0][self.order].to(torch.int32)
+        return self._positions[t].to(torch.long)
+
+    def _build(self, targets, assemble):
+        """the tree construction; returns (radii, [positions per target], modes or None) in construction order"""
+        r, d, R = self.r, self._n_dim, self.radius
+        state = r.initial()
+        rad = torch.as_tensor(r.radius(state), dtype=torch.float64)
+        pos = [torch.zeros(1, dtype=torch.long) for _ in targets]
+        if float(rad[0]) > R:
+            return rad[:0], [p[:0] for p in pos], (torch.zeros(0, d, dtype=torch.long) if assemble else None)
+        parents, values = [], []
+        for j in range(d):
+            n = len(rad)
+            par, val, sts, rads = [torch.arange(n)], [torch.zeros(n, dtype=torch.long)], [state], [rad]
+            for sign in (1, -1):
+                act = torch.arange(n)
+                for t in range(1, self.max_value + 1):
+                    if len(act) == 0:
+                        break
+                    cand = r.extend(_tmap(lambda x: x[act], state), j, torch.full((len(act),), sign * t, dtype=torch.long))
+                    rr = torch.as_tensor(r.radius(cand), dtype=torch.float64)
+                    if bool((rr < rad[act] * (1 - 1e-12)).any()):
+                        raise ValueError("r is not monotone in |h_j| (e.g. product weights > 1 or order weights "
+                                         "increasing with the order): the construction would not give the full set")
+                    ok = rr <= R
+                    if not bool(ok.any()):
+                        break
+                    par.append(act[ok]); val.append(torch.full((int(ok.sum()),), sign * t, dtype=torch.long))
+                    sts.append(_tmap(lambda x: x[ok], cand)); rads.append(rr[ok])
+                    act = act[ok]
+                else:
+                    raise ValueError(f"r does not exceed the radius along coordinate {j}: no finite set")
+            p_j, v_j = torch.cat(par), torch.cat(val)
+            for k, (kind, a, n_lat) in enumerate(targets):         # positions along the tree
+                if kind == "lattice":
+                    pos[k] = (pos[k][p_j] + v_j * a[j]) % n_lat
+                else:
+                    if bool(((v_j < -(a[j] // 2)) | (v_j >= a[j] - a[j] // 2)).any()):
+                        raise ValueError(f"grid {a} too small for the index set (coordinate {j}: aliasing)")
+                    stride = 1
+                    for m in a[j + 1:]:
+                        stride *= m
+                    pos[k] = pos[k][p_j] + (v_j % a[j]) * stride
+            if assemble:
+                parents.append(p_j); values.append(v_j)
+            state = _tmap(lambda *xs: torch.cat(xs), *sts)
+            rad = torch.cat(rads)
+        modes = None
+        if assemble:                                                 # follow the parents back
+            modes = torch.zeros(len(rad), d, dtype=torch.long)
+            idx = torch.arange(len(rad))
+            for j in range(d - 1, -1, -1):
+                modes[:, j] = values[j][idx]
+                idx = parents[j][idx]
+        return rad, pos, modes
 
 
-def _not_monotone():
-    return ValueError("r is not monotone in |h_j| (e.g. product weights > 1 or order weights increasing with the "
-                      "order): the recursive construction would not give the full set")
-
-
-def _lower_set_plain(r, n_dim, radius, max_value, check):
-    zero = torch.zeros(1, n_dim, dtype=torch.long)
-    r0 = torch.as_tensor(r(zero), dtype=torch.float64)
-    if float(r0[0]) > radius:
-        return zero[:0], r0[:0]
-    modes, rad = zero, r0
-    for j in range(n_dim):
-        parts, prad = [modes], [rad]                      # h_j = 0
-        for sign in (1, -1):
-            active, arad = modes, rad
-            for t in range(1, max_value + 1):
-                cand = active.clone()
-                cand[:, j] = sign * t
-                rr = torch.as_tensor(r(cand), dtype=torch.float64)
-                if check and bool((rr < arad * (1 - 1e-12)).any()):
-                    raise _not_monotone()
-                ok = rr <= radius
-                if not bool(ok.any()):
-                    break
-                parts.append(cand[ok]); prad.append(rr[ok])
-                active, arad = active[ok], rr[ok]         # by monotonicity only these can go further
-            else:
-                raise ValueError(f"r does not exceed the radius along coordinate {j}: no finite set")
-        modes, rad = torch.cat(parts, dim=0), torch.cat(prad)
-    return modes, rad
+def lower_set(r, n_dim, radius, **kw):
+    """LowerSet(r, n_dim, radius, ...): see there."""
+    return LowerSet(r, n_dim, radius, **kw)
 
 
 def _tmap(f, *states):
@@ -605,59 +602,10 @@ def _tmap(f, *states):
     return f(*states)
 
 
-def _lower_set_updatable(r, n_dim, radius, max_value, check):
-    state = r.initial()
-    rad = torch.as_tensor(r.radius(state), dtype=torch.float64)
-    if float(rad[0]) > radius:
-        return torch.zeros(0, n_dim, dtype=torch.long), rad[:0]
-    parents, values = [], []                              # per coordinate: parent index and value of each node
-    for j in range(n_dim):
-        n = len(rad)
-        par, val, sts, rads = [torch.arange(n)], [torch.zeros(n, dtype=torch.long)], [state], [rad]
-        for sign in (1, -1):
-            act = torch.arange(n)
-            for t in range(1, max_value + 1):
-                if len(act) == 0:
-                    break
-                base = _tmap(lambda x: x[act], state)
-                cand = r.extend(base, j, torch.full((len(act),), sign * t, dtype=torch.long))
-                rr = torch.as_tensor(r.radius(cand), dtype=torch.float64)
-                if check and bool((rr < rads[0][act] * (1 - 1e-12)).any()):
-                    raise _not_monotone()
-                ok = rr <= radius
-                if not bool(ok.any()):
-                    break
-                par.append(act[ok]); val.append(torch.full((int(ok.sum()),), sign * t, dtype=torch.long))
-                sts.append(_tmap(lambda x: x[ok], cand)); rads.append(rr[ok])
-                act = act[ok]
-            else:
-                raise ValueError(f"r does not exceed the radius along coordinate {j}: no finite set")
-        parents.append(torch.cat(par)); values.append(torch.cat(val))
-        state = _tmap(lambda *xs: torch.cat(xs), *sts)
-        rad = torch.cat(rads)
-    # assemble the modes from the tree: follow the parents back from the last coordinate
-    modes = torch.zeros(len(rad), n_dim, dtype=torch.long)
-    idx = torch.arange(len(rad))
-    for j in range(n_dim - 1, -1, -1):
-        modes[:, j] = values[j][idx]
-        idx = parents[j][idx]
-    return modes, rad
-
-
-def _with_radii(index_set, radii, lattice):
-    index_set.radii = radii
-    if lattice is not None:
-        z, n = lattice
-        z = torch.as_tensor(z, dtype=torch.long)
-        index_set.positions = (index_set.modes() * z).sum(dim=1) % int(n)
-    return index_set
-
-
 class PODRadius:
     """r(h) = prod_{j in supp h} |h_j|^beta / rho_{supp h}, POD weights rho_u = Gamma_{|u|} prod_{j in u} gamma_j, with
     weights(j) -> gamma_j and order_weights(q) -> Gamma_q computable functions (None: all ones; Gamma_0 = 1).
-    Monotone if gamma_j <= 1 and Gamma_q nonincreasing. Usable by `lower_set` both as a plain function (calling it
-    on (N, d) modes) and as an updatable radius (state: product over the support and the support size)."""
+    Monotone if gamma_j <= 1 and Gamma_q nonincreasing. State: product over the support and the support size."""
 
     def __init__(self, beta, weights=None, order_weights=None):
         self.beta, self.weights, self.order_weights = float(beta), weights, order_weights
@@ -674,30 +622,49 @@ class PODRadius:
             self._G[q] = 1.0 if (self.order_weights is None or q == 0) else float(self.order_weights(q))
         return self._G[q]
 
-    def _divide(self, prod, q):
-        G = torch.as_tensor([self._Gamma(k) for k in range(int(q.max()) + 1)], dtype=torch.float64)[q]
-        return torch.where(G > 0, prod / torch.where(G > 0, G, torch.ones_like(G)), torch.full_like(prod, float("inf")))
-
-    def __call__(self, h):                                  # plain function
-        a = h.abs().to(torch.float64)
-        g = torch.as_tensor([self._gamma(j) for j in range(h.shape[1])], dtype=torch.float64)
-        prod = torch.where(a == 0, torch.ones_like(a), a ** self.beta / g).prod(dim=1)
-        return self._divide(prod, (h != 0).sum(dim=1))
-
-    def initial(self):                                      # updatable radius
+    def initial(self):
         return (torch.ones(1, dtype=torch.float64), torch.zeros(1, dtype=torch.long))
 
     def extend(self, state, j, hj):
         prod, q = state
         a = hj.abs().to(torch.float64)
-        f = torch.where(a == 0, torch.ones_like(a), a ** self.beta / self._gamma(j))
-        return (prod * f, q + (hj != 0).long())
+        return (prod * torch.where(a == 0, torch.ones_like(a), a ** self.beta / self._gamma(j)), q + (hj != 0).long())
 
     def radius(self, state):
         prod, q = state
-        return self._divide(prod, q)
+        G = torch.as_tensor([self._Gamma(k) for k in range(int(q.max()) + 1)], dtype=torch.float64)[q]
+        return torch.where(G > 0, prod / torch.where(G > 0, G, torch.ones_like(G)), torch.full_like(prod, float("inf")))
 
 
-def pod_radius(beta, weights=None, order_weights=None):
-    """POD radius as a plain function (see PODRadius, which can also be updated coordinate by coordinate)."""
-    return PODRadius(beta, weights, order_weights)
+class TotalDegreeRadius:
+    """r(h) = sum_j |h_j|^beta / gamma_j (weighted total degree, weighted degree of exactness); weights(j) -> gamma_j."""
+
+    def __init__(self, beta=1.0, weights=None):
+        self.beta, self.weights = float(beta), weights
+
+    def initial(self):
+        return torch.zeros(1, dtype=torch.float64)
+
+    def extend(self, state, j, hj):
+        g = 1.0 if self.weights is None else float(self.weights(j))
+        return state + hj.abs().to(torch.float64) ** self.beta / g
+
+    def radius(self, state):
+        return state
+
+
+class BoxRadius:
+    """r(h) = max_j |h_j| / gamma_j (weighted box); weights(j) -> gamma_j."""
+
+    def __init__(self, weights=None):
+        self.weights = weights
+
+    def initial(self):
+        return torch.zeros(1, dtype=torch.float64)
+
+    def extend(self, state, j, hj):
+        g = 1.0 if self.weights is None else float(self.weights(j))
+        return torch.maximum(state, hj.abs().to(torch.float64) / g)
+
+    def radius(self, state):
+        return state

@@ -131,3 +131,41 @@ def test_different_index_sets_per_layer(transform_kind):
     assert models[0].fno_blocks.convs[1].weight.tensor.shape[-1] == idx1.n_modes != idx0.n_modes
     torch.manual_seed(5)
     _compare(models[0], models[1], torch.randn(2, 1, *shape, dtype=torch.cfloat), tol=1e-4)
+
+
+# ----------------------------------------------------------------------------- LowerSet: positions from the set itself
+from neuralop.layers.index_sets import LowerSet, PODRadius, TotalDegreeRadius
+
+
+def _lower_pair(r, R, transform, shape, c_in=6, c_out=5):
+    index_set = LowerSet(r, 2, R)
+    n_modes = [17, 17]                       # not used by a non-radial index set
+    torch.manual_seed(0)
+    ref = SpectralConv(c_in, c_out, n_modes, complex_data=True, index_set=index_set, spectral_transform=transform)
+    new = IndexedSpectralConv(c_in, c_out, n_modes, complex_data=True, index_set=index_set,
+                              spectral_transform=transform)
+    new.load_state_dict(ref.state_dict())
+    return ref, new
+
+
+@pytest.mark.parametrize("r,R,kind,fine", [
+    (PODRadius(2.0), 81, "lat", None), (PODRadius(2.0), 81, "lat", (4096,)),
+    (PODRadius(2.0, lambda j: [1.0, 0.5][j]), 49, "grid", None), (PODRadius(2.0), 81, "grid", (64, 48)),
+    (TotalDegreeRadius(1.0), 8, "grid", None), (TotalDegreeRadius(1.0), 8, "lat", (2048,))])
+def test_lower_set_positions_same_as_spectralconv(r, R, kind, fine):
+    transform = (Rank1LatticeFFT(n=1024, z=torch.as_tensor(Z), complex_data=True) if kind == "lat"
+                 else RegularGridFFT(order=2, complex_data=True))
+    shape = (1024,) if kind == "lat" else (32, 32)
+    ref, new = _lower_pair(r, R, transform, shape)
+    out = shape if fine is None else tuple(fine)
+    assert new._positions_plan(shape, out, torch.device("cpu")) is not None          # the positions path is used
+    torch.manual_seed(1)
+    _compare(ref, new, torch.randn(3, 6, *shape, dtype=torch.cfloat), output_shape=fine)
+
+
+def test_lower_set_not_fitting_the_grid_falls_back():
+    """|h_j| <= 9 does not fit a 16 x 16 grid: SpectralConv drops those modes, so does the generic path"""
+    ref, new = _lower_pair(PODRadius(2.0), 81, RegularGridFFT(order=2, complex_data=True), (16, 16))
+    assert new._positions_plan((16, 16), (16, 16), torch.device("cpu")) is None
+    torch.manual_seed(1)
+    _compare(ref, new, torch.randn(3, 6, 16, 16, dtype=torch.cfloat))

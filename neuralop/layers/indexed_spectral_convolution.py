@@ -17,6 +17,8 @@ Optimisations, introduced one at a time (each tested against SpectralConv, outpu
   4. output on other points (super-resolution, a resolution change inside the network): the selected modes are
      placed at their positions in the output spectrum (grid: h mod m_out, cropped as SpectralConv crops; lattice:
      h.z mod n_out), so the result is the exact trigonometric polynomial at the new points.
+  5. index sets that know the FFT positions of their modes (LowerSet, which does not store the modes) give the
+     flat indices directly: no modes are formed, no selection is computed.
 
 Every configuration it does not optimise (real-valued data, separable or factorized weights, half/mixed
 precision, resolution_scaling_factor) is passed on to SpectralConv.forward unchanged.
@@ -64,6 +66,10 @@ class IndexedSpectralConv(SpectralConv):
         if plan is not None:
             return plan
         t = self.spectral_transform
+        plan = self._positions_plan(size, out_size, x.device)
+        if plan is not None:
+            self._plans[key] = plan
+            return plan
         sel = t.selection(index_set=self.index_set, fft_size=size, max_n_modes=self.max_n_modes,
                           true_n_modes=self.true_n_modes, separable=False, device=x.device)
         # slice selections (a hyperrectangle on the grid) -> explicit index lists, enumerated in the same
@@ -113,6 +119,26 @@ class IndexedSpectralConv(SpectralConv):
                      out_index=out.to(torch.long).contiguous(), out_keep=out_keep)
         self._plans[key] = plan
         return plan
+
+    def _positions_plan(self, size, out_size, device):
+        """index sets that provide the FFT positions of their modes themselves (LowerSet: computed during the
+        construction, the modes are not formed): no selection needed, the weights are in the set's order. None if
+        not available or if the set does not fit the grid (then the generic path, which drops such modes)."""
+        s, t = self.index_set, self.spectral_transform
+        if not hasattr(s, "lattice_positions"):
+            return None
+        try:
+            if isinstance(t, Rank1LatticeFFT):
+                z = tuple(int(v) for v in t.z.reshape(-1).tolist())
+                flat = s.lattice_positions(z, size[0])
+                out = flat if out_size == size else s.lattice_positions(z, out_size[0])
+            else:
+                flat = s.grid_positions(size)
+                out = flat if out_size == size else s.grid_positions(out_size)
+        except ValueError:
+            return None
+        return _Plan(flat_index=flat.to(device), weight_index=None, fft_size=size, out_size=out_size,
+                     out_index=out.to(device), out_keep=None)
 
     # ------------------------------------------------------------------ forward
     def forward(self, x, output_shape=None):

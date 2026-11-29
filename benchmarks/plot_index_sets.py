@@ -11,9 +11,8 @@ stem = sys.argv[2]
 size = {int(k): v for k, v in res["size"].items()}
 style = {"brute force": ("#666666", "x", (0, (1, 1))),
          "HyperbolicCrossIndexSet": ("#0072B2", "o", "-"),
-         "weighted_index_set": ("#009E73", "s", "-"),
-         "lower_set, plain r": ("#D55E00", "^", "--"),
-         "lower_set, updatable r": ("#CC79A7", "D", "-")}
+         "LowerSet, modes": ("#CC79A7", "D", "-"),
+         "LowerSet, positions": ("#009E73", "s", "--")}
 plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True,
                      "grid.color": "#dddddd", "grid.linewidth": 0.6})
 fig, ax = plt.subplots(1, 2, figsize=(10.5, 4.0), constrained_layout=True, sharey=True)
@@ -34,7 +33,7 @@ ax[0].set_title("(a) time against the dimension", fontsize=9)
 ax[1].set_title("(b) time against the size of the set", fontsize=9)
 handles, labels = ax[0].get_legend_handles_labels()
 h1, l1 = ax[1].get_legend_handles_labels()
-fig.legend(handles + h1, labels + l1, loc="outside lower center", ncol=6, frameon=False)
+fig.legend(handles + h1, labels + l1, loc="outside lower center", ncol=5, frameon=False)
 fig.suptitle(rf"Index-set construction: order-dependent weights (interaction order $\leq 2$), $\beta = {res['beta']:g}$, "
              f"R = {res['radius']:g}; laptop CPU, {res['threads']} threads; all methods give the same set", fontsize=9)
 fig.savefig(stem + ".png", dpi=150); fig.savefig(stem + ".pdf")
