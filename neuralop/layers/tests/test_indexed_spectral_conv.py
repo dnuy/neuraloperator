@@ -45,7 +45,8 @@ def _pair(kind, M, c_in=6, c_out=5):
 
 def _compare(ref, new, x, output_shape=None, tol=1e-5):
     xa = x.clone().requires_grad_(True); xb = x.clone().requires_grad_(True)
-    ya = ref(xa, output_shape=output_shape); yb = new(xb, output_shape=output_shape)
+    kw = {} if output_shape is None else {"output_shape": output_shape}
+    ya = ref(xa, **kw); yb = new(xb, **kw)
     assert ya.shape == yb.shape
     scale = ya.abs().max()
     assert (ya - yb).abs().max() <= tol * scale

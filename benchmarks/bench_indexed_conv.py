@@ -76,12 +76,15 @@ def bench_model(kind, M, d, L, repeats):
     kw = dict(n_modes=n_modes, in_channels=1, out_channels=1, hidden_channels=d, n_layers=L, fno_skip="linear",
               use_channel_mlp=False, projection_channel_ratio=0, lifting_channel_ratio=0, complex_data=True,
               index_set=index_set, spectral_transform=transform, positional_embedding=None)
+    from neuralop.layers.fast_complex import use_fast_complex
     torch.manual_seed(0); ref = FNO(**kw).to(dev)
     torch.manual_seed(0); new = FNO(conv_module=IndexedSpectralConv, **kw).to(dev)
     new.load_state_dict(ref.state_dict())
+    fast = FNO(conv_module=IndexedSpectralConv, **kw).to(dev); fast.load_state_dict(ref.state_dict())
+    use_fast_complex(fast)
     x = torch.randn(a.batch, 1, *shape, dtype=torch.cfloat, device=dev)
     out = []
-    for model in (ref, new):
+    for model in (ref, new, fast):
         opt = torch.optim.Adam(model.parameters(), lr=1e-3)
         ts = []
         for k in range(repeats + 3):
@@ -95,10 +98,14 @@ def bench_model(kind, M, d, L, repeats):
 
 
 if a.model:
-    print(f"\nwhole FNO, one training step (fwd+bwd+Adam), batch {a.batch} (ms)")
-    print(f"{'config':14s} {'L':>2s} {'d':>4s} {'FNO default':>12s} {'Indexed':>9s} {'speed-up':>9s}")
+    print(f"\nwhole FNO, one training step (fwd+bwd+Adam), batch {a.batch} (ms); 'vs grid' = time of the standard "
+          "FNO (box on the grid, M=9, defaults) / this configuration, fully optimised")
+    print(f"{'config':14s} {'L':>2s} {'d':>4s} {'default':>9s} {'Indexed':>9s} {'+complex':>9s} {'speed-up':>9s} {'vs grid':>8s}")
+    rows = {}
     for cfg in a.configs:
         kind, M = cfg.split(":")
         for L, d in [(2, 16), (2, 64), (4, 64)]:
-            t_ref, t_new = bench_model(kind, int(M), d, L, a.repeats)
-            print(f"{cfg:14s} {L:2d} {d:4d} {1e3 * t_ref:12.2f} {1e3 * t_new:9.2f} {t_ref / t_new:9.2f}")
+            rows[(cfg, L, d)] = bench_model(kind, int(M), d, L, a.repeats)
+    for (cfg, L, d), (t_ref, t_new, t_fast) in rows.items():
+        base = rows.get(("box-grid:9", L, d), (float("nan"),))[0]
+        print(f"{cfg:14s} {L:2d} {d:4d} {1e3 * t_ref:9.2f} {1e3 * t_new:9.2f} {1e3 * t_fast:9.2f} {t_ref / t_fast:9.2f} {base / t_fast:8.2f}")
