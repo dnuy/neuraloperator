@@ -524,3 +524,89 @@ def weighted_index_set(radius, n_dim, combine="prod", cost=None, beta=1.0, weigh
     out = ExplicitIndexSet(cand[order])
     out.radii = r[order]
     return out
+
+
+# ----------------------------------------------------------------------------- lower sets from a given r(h)
+def lower_set(r, n_dim, radius, max_value=10**4, check=True, lattice=None):
+    """The index set {h in Z^d : r(h) <= radius} for a given, computable r.
+
+    r: a vectorised function, (N, n_dim) long tensor -> (N,) float tensor (weights inside r are themselves
+    computable functions, e.g. rho_u = Gamma_{|u|} prod_{j in u} gamma_j: see `pod_radius`).
+    Condition: r is monotone, r(k) <= r(h) whenever |k_j| <= |h_j| for all j, so the set is downward closed (a
+    lower set) and r(h_1, ..., h_k, 0, ..., 0) needs no special treatment. Then the set is built coordinate by
+    coordinate: every vector built so far (zeros in the remaining coordinates) is extended by h_j = +1, +2, ...
+    and -1, -2, ... until r exceeds the radius. r is evaluated on the modes of the set and at most two vectors
+    just outside per vector and coordinate (at most about 3 d |set| evaluations).
+
+    check: verify on the result a necessary consequence of monotonicity (reducing the last nonzero coordinate of
+    a mode by one in absolute value never increases r); raises ValueError otherwise.
+    lattice: optional (z, n); then the result also carries `positions` = h.z mod n (the 1D FFT positions of a
+    rank-1 lattice), so a caller can drop the n_dim-dimensional modes afterwards.
+
+    Returns an ExplicitIndexSet, modes sorted by r (ties lexicographic), with the radii as attribute `radii`."""
+    zero = torch.zeros(1, n_dim, dtype=torch.long)
+    if float(r(zero)[0]) > radius:
+        return _with_radii(ExplicitIndexSet(zero[:0]), torch.zeros(0, dtype=torch.float64), lattice)
+    modes = zero
+    for j in range(n_dim):
+        parts = [modes]                                   # h_j = 0
+        for sign in (1, -1):
+            active = modes
+            for t in range(1, max_value + 1):
+                cand = active.clone()
+                cand[:, j] = sign * t
+                ok = torch.as_tensor(r(cand)) <= radius
+                if not bool(ok.any()):
+                    break
+                parts.append(cand[ok])
+                active = active[ok]                       # by monotonicity only these can go further
+            else:
+                raise ValueError(f"r does not exceed the radius along coordinate {j}: no finite set")
+        modes = torch.cat(parts, dim=0)
+    radii = torch.as_tensor(r(modes), dtype=torch.float64)
+    if check and len(modes) > 1:
+        nz = modes != 0
+        last = n_dim - 1 - torch.argmax(nz.flip(1).long(), dim=1)          # last nonzero coordinate
+        has = nz.any(dim=1)
+        parent = modes[has].clone()
+        rows = torch.arange(len(parent))
+        parent[rows, last[has]] -= torch.sign(parent[rows, last[has]])
+        if bool((torch.as_tensor(r(parent), dtype=torch.float64) > radii[has] * (1 + 1e-12)).any()):
+            raise ValueError("r is not monotone in |h_j| (e.g. product weights > 1 or order weights increasing "
+                             "with the order): the recursive construction would not give the full set")
+    # sort by r, ties lexicographic
+    order = torch.argsort(modes[:, n_dim - 1], stable=True) if n_dim else torch.arange(len(modes))
+    for j in range(n_dim - 2, -1, -1):
+        order = order[torch.argsort(modes[order, j], stable=True)]
+    modes, radii = modes[order], radii[order]
+    order = torch.sort(radii, stable=True).indices
+    return _with_radii(ExplicitIndexSet(modes[order]), radii[order], lattice)
+
+
+def _with_radii(index_set, radii, lattice):
+    index_set.radii = radii
+    if lattice is not None:
+        z, n = lattice
+        z = torch.as_tensor(z, dtype=torch.long)
+        index_set.positions = (index_set.modes() * z).sum(dim=1) % int(n)
+    return index_set
+
+
+def pod_radius(beta, weights=None, order_weights=None):
+    """r(h) = prod_{j in supp h} |h_j|^beta / rho_{supp h} with POD weights rho_u = Gamma_{|u|} prod_{j in u} gamma_j,
+    as a function for `lower_set`. weights(j) -> gamma_j and order_weights(q) -> Gamma_q are computable functions
+    (or None: all ones); monotone if gamma_j <= 1 and Gamma_q is nonincreasing in q (Gamma_0 = 1)."""
+    def r(h):
+        a = h.abs().to(torch.float64)
+        d = h.shape[1]
+        g = torch.ones(d, dtype=torch.float64) if weights is None else torch.as_tensor(
+            [float(weights(j)) for j in range(d)], dtype=torch.float64)
+        f = torch.where(a == 0, torch.ones_like(a), a ** beta / g)
+        val = f.prod(dim=1)
+        if order_weights is not None:
+            q = (h != 0).sum(dim=1)
+            gam = torch.as_tensor([1.0] + [float(order_weights(k)) for k in range(1, d + 1)], dtype=torch.float64)[q]
+            val = torch.where(gam > 0, val / torch.where(gam > 0, gam, torch.ones_like(gam)),
+                              torch.full_like(val, float("inf")))
+        return val
+    return r
