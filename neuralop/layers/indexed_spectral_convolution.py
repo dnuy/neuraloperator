@@ -12,15 +12,14 @@ Optimisations, introduced one at a time (each tested against SpectralConv, outpu
   2. the contraction out[b,o,a] = sum_i x[b,i,a] w[i,o,a] as one batched matrix product over the modes
      (torch.bmm on (|A|, b, in) x (|A|, in, out)) instead of tensorly's einsum (which, via opt_einsum, issued
      several small copies per mode).
-
   3. the same path for a hyperrectangle on the grid (the standard FNO), so that an optimised grid FNO can be
      compared with the optimised lattice/hyperbolic-cross variants.
   4. output on other points (super-resolution, a resolution change inside the network): the selected modes are
      placed at their positions in the output spectrum (grid: h mod m_out, cropped as SpectralConv crops; lattice:
      h.z mod n_out), so the result is the exact trigonometric polynomial at the new points.
 
-Every configuration it does not optimise (real-valued data, separable or factorized weights, half/mixed precision, resolution_scaling_factor) is passed on
-to SpectralConv.forward unchanged.
+Every configuration it does not optimise (real-valued data, separable or factorized weights, half/mixed
+precision, resolution_scaling_factor) is passed on to SpectralConv.forward unchanged.
 """
 from dataclasses import dataclass
 
