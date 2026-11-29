@@ -66,12 +66,16 @@ def test_same_output_and_gradients_as_spectralconv(kind, M):
     _compare(ref, new, torch.randn(3, 6, *shape, dtype=torch.cfloat))
 
 
-@pytest.mark.parametrize("kind,M", [("hc-grid", 9), ("hc-lat", 9), ("box-lat", 9)])
-def test_same_output_on_finer_points(kind, M):
+@pytest.mark.parametrize("kind,M,fine", [("hc-grid", 9, (64, 64)), ("hc-lat", 9, (4096,)), ("box-lat", 9, (4096,)),
+                                         ("box-grid", 9, (64, 64)), ("box-grid", 9, (48, 40)), ("hc-grid", 81, (64, 48)),
+                                         ("box-grid", 15, (24, 24)), ("hc-lat", 225, (2048,))])
+def test_same_output_on_other_points(kind, M, fine):
+    """finer and coarser outputs (a coarser grid crops modes, as SpectralConv does), through the fast path"""
     ref, new, shape = _pair(kind, M)
-    fine = (4096,) if kind.endswith("lat") else (64, 64)
     torch.manual_seed(2)
-    _compare(ref, new, torch.randn(2, 6, *shape, dtype=torch.cfloat), output_shape=fine)
+    x = torch.randn(2, 6, *shape, dtype=torch.cfloat)
+    assert new._fast_path(x, fine)
+    _compare(ref, new, x, output_shape=fine)
 
 
 @pytest.mark.parametrize("kind,M", [("hc-lat", 9), ("box-lat", 13), ("hc-grid", 81)])

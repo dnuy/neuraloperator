@@ -15,8 +15,11 @@ Optimisations, introduced one at a time (each tested against SpectralConv, outpu
 
   3. the same path for a hyperrectangle on the grid (the standard FNO), so that an optimised grid FNO can be
      compared with the optimised lattice/hyperbolic-cross variants.
+  4. output on other points (super-resolution, a resolution change inside the network): the selected modes are
+     placed at their positions in the output spectrum (grid: h mod m_out, cropped as SpectralConv crops; lattice:
+     h.z mod n_out), so the result is the exact trigonometric polynomial at the new points.
 
-Every configuration it does not optimise (real-valued data, separable or factorized weights, half/mixed precision, output on other points, resolution scaling) is passed on
+Every configuration it does not optimise (real-valued data, separable or factorized weights, half/mixed precision, resolution_scaling_factor) is passed on
 to SpectralConv.forward unchanged.
 """
 from dataclasses import dataclass
@@ -29,13 +32,16 @@ from .spectral_transforms import Rank1LatticeFFT, RegularGridFFT
 
 @dataclass
 class _Plan:
-    flat_index: torch.Tensor       # positions of the selected modes in the flattened, unshifted spectrum
+    flat_index: torch.Tensor       # positions of the selected modes in the flattened, unshifted input spectrum
     weight_index: torch.Tensor     # which weights belong to them (None: all, in order)
     fft_size: tuple
+    out_size: tuple                # output points (= fft_size unless the output is on other points)
+    out_index: torch.Tensor        # positions of the selected modes in the flattened output spectrum
+    out_keep: torch.Tensor         # which selected modes exist in the output spectrum (None: all)
 
 
 class IndexedSpectralConv(SpectralConv):
-    """SpectralConv with an efficient forward pass (complex data, dense weights, same input and output points)."""
+    """SpectralConv with an efficient forward pass (complex data, dense weights)."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -45,15 +51,16 @@ class IndexedSpectralConv(SpectralConv):
     def _fast_path(self, x, output_shape):
         t = self.spectral_transform
         indexed = isinstance(t, (Rank1LatticeFFT, RegularGridFFT))     # (a hyperrectangle on the grid included)
-        same_points = output_shape is None or tuple(output_shape) == tuple(x.shape[2:])
-        return (indexed and self.complex_data and t.complex_data and same_points
+        same_ndim = output_shape is None or len(tuple(output_shape)) == x.ndim - 2
+        return (indexed and self.complex_data and t.complex_data and same_ndim
                 and self.resolution_scaling_factor is None and not self.separable
                 and self.fno_block_precision == "full" and torch.is_tensor(getattr(self.weight, "tensor", None)))
 
     # ------------------------------------------------------------------ index plan (from SpectralConv's own selection)
-    def _plan(self, x):
+    def _plan(self, x, output_shape=None):
         size = tuple(x.shape[2:])
-        key = (x.device, size)
+        out_size = size if output_shape is None else tuple(int(v) for v in output_shape)
+        key = (x.device, size, out_size)
         plan = self._plans.get(key)
         if plan is not None:
             return plan
@@ -69,14 +76,30 @@ class IndexedSpectralConv(SpectralConv):
             wx = [torch.arange(*i.indices(m), device=x.device) for i, m in zip(w_idx, wdims)]
             idx = [g.reshape(-1) for g in torch.meshgrid(*ax, indexing="ij")]
             w_idx = [g.reshape(-1) for g in torch.meshgrid(*wx, indexing="ij")]
+        out_keep = None
         if isinstance(t, RegularGridFFT):
             # SpectralConv indexes the fftshift-ed spectrum: shifted position p <-> frequency p - m//2 <-> m-periodic
             # position (p - m//2) mod m of the unshifted spectrum
-            flat = torch.zeros_like(idx[0])
-            for p, m in zip(idx, size):
-                flat = flat * m + (p - m // 2) % m
+            freqs = [p - m // 2 for p, m in zip(idx, size)]
+            flat = torch.zeros_like(idx[0]); out = torch.zeros_like(idx[0])
+            keep = torch.ones_like(idx[0], dtype=torch.bool)
+            for f, m, mo in zip(freqs, size, out_size):
+                flat = flat * m + f % m
+                out = out * mo + f % mo
+                keep &= (f >= -(mo // 2)) & (f < mo - mo // 2)     # SpectralConv crops a smaller output spectrum
+            if not bool(keep.all()):
+                out_keep = keep
         else:
             flat = idx[0]               # lattice: already the position in the (unshifted) 1D spectrum
+            out = flat
+            if out_size != size:        # the frequencies h of the selected modes, as in Rank1LatticeFFT.selection
+                from .spectral_transforms import radius_from_n_modes
+                modes = self.index_set.modes(device=x.device,
+                                             radius=radius_from_n_modes(self.index_set, self.true_n_modes))
+                _, keep_in = t._coefficients(modes, size, x.device, n=size[0])
+                out, keep_out = t._coefficients(modes[keep_in], out_size, x.device, n=out_size[0])
+                if not bool(keep_out.all()):
+                    raise NotImplementedError("output lattice too small for the index set")
         # weight index -> one flat index over the weight's mode dimensions (a hyperrectangle on the lattice has
         # 2D weights (in, out, m1, m2) indexed by mode coordinates; other index sets a 1D list)
         w = torch.zeros_like(w_idx[0])
@@ -85,7 +108,10 @@ class IndexedSpectralConv(SpectralConv):
         n_w = int(torch.tensor(wdims).prod())
         if w.numel() == n_w and torch.equal(w, torch.arange(n_w, device=w.device)):
             w = None                    # identity: use the weights as they are (flattened view, no copy)
-        plan = _Plan(flat_index=flat.to(torch.long).contiguous(), weight_index=w, fft_size=size)
+        if out_keep is not None:
+            out = out[out_keep]
+        plan = _Plan(flat_index=flat.to(torch.long).contiguous(), weight_index=w, fft_size=size, out_size=out_size,
+                     out_index=out.to(torch.long).contiguous(), out_keep=out_keep)
         self._plans[key] = plan
         return plan
 
@@ -93,8 +119,8 @@ class IndexedSpectralConv(SpectralConv):
     def forward(self, x, output_shape=None):
         if not self._fast_path(x, output_shape):
             return super().forward(x, output_shape=output_shape)
-        plan = self._plan(x)
-        b, size = x.shape[0], plan.fft_size
+        plan = self._plan(x, output_shape)
+        b, size, out_size = x.shape[0], plan.fft_size, plan.out_size
         dims = tuple(range(-len(size), 0))
         x_fft = torch.fft.fftn(x.contiguous(), norm=self.fft_norm, dim=dims).reshape(b, self.in_channels, -1)
         x_sel = x_fft.index_select(-1, plan.flat_index)                          # (b, in, |A|)
@@ -105,9 +131,14 @@ class IndexedSpectralConv(SpectralConv):
         # (contiguous operands: complex bmm on non-contiguous views copies every batch matrix separately)
         out_sel = torch.bmm(x_sel.permute(2, 0, 1).contiguous(),
                             weight.permute(2, 0, 1).contiguous()).permute(1, 2, 0)              # (b, out, |A|)
-        out_fft = torch.zeros(b, self.out_channels, x_fft.shape[-1], device=x.device, dtype=out_sel.dtype)
-        out_fft = out_fft.index_copy(-1, plan.flat_index, out_sel)
-        out = torch.fft.ifftn(out_fft.reshape(b, self.out_channels, *size), norm=self.fft_norm, dim=dims)
+        if plan.out_keep is not None:
+            out_sel = out_sel[..., plan.out_keep]
+        n_out = 1
+        for m in out_size:
+            n_out *= m
+        out_fft = torch.zeros(b, self.out_channels, n_out, device=x.device, dtype=out_sel.dtype)
+        out_fft = out_fft.index_copy(-1, plan.out_index, out_sel)
+        out = torch.fft.ifftn(out_fft.reshape(b, self.out_channels, *out_size), norm=self.fft_norm, dim=dims)
         if self.bias is not None:
             out = out + self.bias
         return out
