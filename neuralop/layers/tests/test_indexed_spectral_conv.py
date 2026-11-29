@@ -86,3 +86,43 @@ def test_same_fno(kind, M):
     assert all(isinstance(c, IndexedSpectralConv) for c in new.fno_blocks.convs)
     torch.manual_seed(3)
     _compare(ref, new, torch.randn(2, 1, *shape, dtype=torch.cfloat), tol=1e-4)
+
+
+@pytest.mark.parametrize("kind,M", [("hc-lat", 9), ("hc-grid", 9), ("box-lat", 9)])
+def test_resolution_change_in_the_middle_of_the_network(kind, M):
+    """layer 1 maps to the fine points, layer 2 works there; both classes agree, and the result at the coarse
+    points equals the all-coarse network's spectral part only up to the skip interpolation (not tested here)"""
+    index_set, transform, n_modes, shape = _setup(kind, M)
+    fine = [4096] if kind.endswith("lat") else [64, 64]
+    kw = dict(n_modes=n_modes, in_channels=1, out_channels=1, hidden_channels=8, n_layers=2, fno_skip="linear",
+              use_channel_mlp=False, projection_channel_ratio=0, lifting_channel_ratio=0, complex_data=True,
+              index_set=index_set, spectral_transform=transform, positional_embedding=None)
+    torch.manual_seed(0); ref = FNO(**kw)
+    new = FNO(conv_module=IndexedSpectralConv, **kw); new.load_state_dict(ref.state_dict())
+    torch.manual_seed(4)
+    x = torch.randn(2, 1, *shape, dtype=torch.cfloat)
+    with torch.no_grad():
+        ya = ref(x, output_shape=[fine, None]); yb = new(x, output_shape=[fine, None])
+    assert ya.shape[2:] == tuple(fine)
+    assert (ya - yb).abs().max() <= 1e-4 * ya.abs().max()
+
+
+@pytest.mark.parametrize("transform_kind", ["lat", "grid"])
+def test_different_index_sets_per_layer(transform_kind):
+    """FNOBlocks takes one index set for all layers, but a layer can be replaced by one with another index set"""
+    idx0, transform, n0, shape = _setup(f"hc-{transform_kind}", 9)
+    idx1, _, n1, _ = _setup(f"hc-{transform_kind}", 81)
+    kw = dict(n_modes=n0, in_channels=1, out_channels=1, hidden_channels=8, n_layers=2, fno_skip="linear",
+              use_channel_mlp=False, projection_channel_ratio=0, lifting_channel_ratio=0, complex_data=True,
+              index_set=idx0, spectral_transform=transform, positional_embedding=None)
+    models = []
+    for cls in (SpectralConv, IndexedSpectralConv):
+        torch.manual_seed(0)
+        m = FNO(conv_module=cls, **kw)
+        torch.manual_seed(1)
+        m.fno_blocks.convs[1] = cls(8, 8, n1, complex_data=True, index_set=idx1, spectral_transform=transform)
+        models.append(m)
+    models[1].load_state_dict(models[0].state_dict())
+    assert models[0].fno_blocks.convs[1].weight.tensor.shape[-1] == idx1.n_modes != idx0.n_modes
+    torch.manual_seed(5)
+    _compare(models[0], models[1], torch.randn(2, 1, *shape, dtype=torch.cfloat), tol=1e-4)
