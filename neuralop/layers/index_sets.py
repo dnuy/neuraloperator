@@ -226,10 +226,16 @@ class HyperRectangleIndexSet(RadialIndexSet):
 
 
 class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
-    """Hyperbolic cross index set with product weights.
+    """Hyperbolic cross index set with product, order-dependent or POD weights.
 
     Modes satisfy
-    ``prod(abs(k[j]) ** beta / weights[j] for k[j] != 0) <= radius``.
+    ``prod(abs(k[j]) ** beta / weights[j] for k[j] != 0) / order_weights[q - 1] <= radius``
+    with ``q`` the number of nonzero entries of ``k`` (no division for ``q = 0`` or ``order_weights=None``).
+    In the notation of weighted Korobov spaces, ``r(k) = prod_{j in supp k} |k_j|^beta / rho_{supp k}`` with
+    POD weights ``rho_u = Gamma_{|u|} prod_{j in u} gamma_j``: ``weights = gamma`` (product weights; all ones for
+    pure order-dependent weights) and ``order_weights = (Gamma_1, ..., Gamma_d)``, ``Gamma_0 = 1``
+    (``order_weights=None``: all ones, i.e. product weights). ``Gamma_q = 0`` excludes all modes with ``q``
+    nonzero entries (a bound on the interaction order).
     Modes are ordered by integer radius blocks: all modes with radius <= 1,
     then the new modes with radius <= 2, and so on. ``radius_starts[r]`` gives
     the first index in ``modes()`` whose integer radius is ``r``.
@@ -251,6 +257,7 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
         n_dim: int,
         weights: Optional[Sequence[float]] = None,
         beta: float = 1.0,
+        order_weights: Optional[Sequence[float]] = None,
     ):
         if weights is None:
             weights = [1.0] * n_dim
@@ -262,6 +269,17 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
             raise ValueError("beta must be at least 1 (or exceptionally zero)")
         self.weights = tuple(float(weight) for weight in weights)
         self.beta = float(beta)
+        if order_weights is not None:
+            order_weights = [float(g) for g in order_weights]
+            if len(order_weights) < n_dim:          # orders beyond the given ones are excluded
+                order_weights = order_weights + [0.0] * (n_dim - len(order_weights))
+            if beta == 0:
+                raise ValueError("order_weights need a hyperbolic cross (beta != 0)")
+            if any(g < 0 for g in order_weights):
+                raise ValueError("order_weights must be nonnegative")
+            self.order_weights = tuple(order_weights[:n_dim])
+        else:
+            self.order_weights = None
         self._n_dim = n_dim
         self.set_radius(radius)
 
@@ -316,7 +334,9 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
             ]
             max_integer_radius = int(ceil(radius))
         else:
-            max_mode = ceil((radius * max(self.weights)) ** (1 / self.beta))
+            # one nonzero coordinate: |k|^beta / weights[j] / Gamma_1 <= radius (order weights may enlarge the range)
+            g1 = 1.0 if self.order_weights is None else max(1.0, max(self.order_weights))
+            max_mode = ceil((radius * max(self.weights) * g1) ** (1 / self.beta))
             ranges = [torch.arange(-max_mode, max_mode + 1, dtype=torch.long)] * self._n_dim
             max_integer_radius = int(ceil(radius))
         n_dim = self._n_dim
@@ -338,6 +358,11 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
             scaled_modes = abs_modes**self.beta / weights_tensor
             scaled_modes = torch.where(abs_modes == 0, 1, scaled_modes)
             mode_radii = torch.prod(scaled_modes, dim=1)
+            if self.order_weights is not None:
+                gamma = torch.as_tensor((1.0,) + self.order_weights, dtype=torch.float64)    # Gamma_0 = 1
+                g = gamma[(modes != 0).sum(dim=1)]
+                mode_radii = torch.where(g > 0, mode_radii / torch.where(g > 0, g, torch.ones_like(g)),
+                                         torch.full_like(mode_radii, float("inf")))
         criterion = mode_radii <= radius
         modes = modes[criterion]
         mode_radii = mode_radii[criterion]
@@ -363,34 +388,15 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
         return modes, radius_starts
 
     def _hyperbolic_cross_candidates(self, radius, max_mode):
-        """All k in [-max_mode, max_mode]^n_dim that can satisfy prod_j f_j(k_j) <= radius, with f_j(0) = 1 and
-        f_j(k) = |k|^beta / weights[j], in lexicographic order (first coordinate slowest, as meshgrid "ij").
-
-        A superset of the hyperbolic cross: a prefix (k_1..k_j) is kept while its product times the smallest
-        possible factor of the remaining coordinates (min(1, min_k f_i(k))) does not exceed radius by more than a
-        relative 1e-9, so floating-point rounding can never drop a mode that the exact criterion keeps."""
-        n_dim, beta = self._n_dim, self.beta
+        """All k in [-max_mode, max_mode]^n_dim that can satisfy the criterion, in lexicographic order (first
+        coordinate slowest, as meshgrid "ij"): a superset, see `_recursive_candidates`."""
         values = torch.arange(-max_mode, max_mode + 1, dtype=torch.long)
         abs_v = torch.abs(values).to(torch.float64)
         factors = []
-        for j in range(n_dim):
-            f = abs_v ** beta / self.weights[j]
+        for j in range(self._n_dim):
+            f = abs_v ** self.beta / self.weights[j]
             factors.append(torch.where(abs_v == 0, torch.ones_like(f), f))
-        # smallest possible product of the coordinates j+1, ..., n_dim-1
-        min_rest = [1.0] * (n_dim + 1)
-        for j in range(n_dim - 1, -1, -1):
-            min_rest[j] = min_rest[j + 1] * min(1.0, float(factors[j].min()))
-        bound = radius * (1 + 1e-9)
-        prefix = torch.zeros(1, 0, dtype=torch.long)
-        product = torch.ones(1, dtype=torch.float64)
-        for j in range(n_dim):
-            # extend every prefix by every value (prefix-major, value-minor: keeps the lexicographic order)
-            new_product = product[:, None] * factors[j][None, :]                   # (n_prefix, n_values)
-            keep = new_product * min_rest[j + 1] <= bound
-            rows, cols = keep.nonzero(as_tuple=True)                              # row-major: ordered
-            prefix = torch.cat([prefix[rows], values[cols][:, None]], dim=1)
-            product = new_product[rows, cols]
-        return prefix
+        return _recursive_candidates(radius, values, factors, "prod", self.order_weights)
 
     def modes(self, device=None, radius=None):
         """Return stored hyperbolic-cross modes, optionally truncated by radius."""
@@ -415,3 +421,106 @@ class HyperbolicCrossIndexSet(RadialIndexSet, ExplicitIndexSet):
         if self.beta == 0:
             return half_width / self.weights[0]
         return half_width**self.beta / self.weights[0]
+
+
+# ----------------------------------------------------------------------------- weighted index sets (general r(h))
+def _recursive_candidates(radius, values, factors, combine="prod", order_weights=None, rel_tol=1e-9):
+    """Candidates for {k : r(k) <= radius}, r(k) = (combine_j factors[j][k_j]) / Gamma_{|supp k|}, built coordinate
+    by coordinate, in lexicographic order (first coordinate slowest), as a superset: a prefix is kept while the
+    smallest value it can still reach does not exceed radius by more than rel_tol (relative). The caller applies
+    the exact criterion to the result.
+
+    values: (n_values,) the integer values of one coordinate; factors: one (n_values,) float64 tensor per
+    coordinate, with the neutral element of `combine` at value 0 (1 for "prod", 0 for "sum" and "max") and
+    nonnegative entries; order_weights: (Gamma_1, ..., Gamma_d) or None (Gamma_q = 0 excludes order q)."""
+    n_dim = len(factors)
+    neutral = {"prod": 1.0, "sum": 0.0, "max": 0.0}[combine]
+    op = {"prod": torch.mul, "sum": torch.add, "max": torch.maximum}[combine]
+    # the smallest possible combined value of the coordinates j, ..., n_dim-1 (a coordinate may always be 0)
+    rest = [neutral] * (n_dim + 1)
+    for j in range(n_dim - 1, -1, -1):
+        m = min(neutral, float(factors[j].min()))
+        rest[j] = {"prod": rest[j + 1] * m, "sum": rest[j + 1] + m, "max": max(rest[j + 1], m)}[combine]
+    bound = radius * (1 + rel_tol)
+    if order_weights is not None:
+        gamma = (1.0,) + tuple(order_weights) + (0.0,) * (n_dim - len(order_weights))
+        best_gamma = [[max(gamma[q:q + (n_dim - j) + 1]) for q in range(n_dim + 1)] for j in range(n_dim + 1)]
+    prefix = torch.zeros(1, 0, dtype=torch.long)
+    acc = torch.full((1,), neutral, dtype=torch.float64)
+    support = torch.zeros(1, dtype=torch.long)
+    nonzero_v = values != 0
+    for j in range(n_dim):
+        # extend every prefix by every value (prefix-major, value-minor: keeps the lexicographic order)
+        new_acc = op(acc[:, None], factors[j][None, :])                        # (n_prefix, n_values)
+        reach = op(new_acc, torch.full_like(new_acc, rest[j + 1])) if combine != "prod" else new_acc * rest[j + 1]
+        new_support = support[:, None] + nonzero_v[None, :].long()
+        if order_weights is None:
+            keep = reach <= bound
+        else:
+            bg = torch.as_tensor(best_gamma[j + 1], dtype=torch.float64)[new_support]
+            keep = (bg > 0) & (reach <= bound * bg)
+        rows, cols = keep.nonzero(as_tuple=True)                              # row-major: ordered
+        prefix = torch.cat([prefix[rows], values[cols][:, None]], dim=1)
+        acc = new_acc[rows, cols]
+        support = new_support[rows, cols]
+    return prefix
+
+
+def weighted_index_set(radius, n_dim, combine="prod", cost=None, beta=1.0, weights=None, order_weights=None,
+                       max_value=10**6):
+    """Weighted index set {h in Z^d : r(h) <= radius} with
+
+        r(h) = ( combine_{j in supp h} cost(|h_j|) / weights[j] ) / Gamma_{|supp h|},
+
+    combine in {"prod", "sum", "max"}, cost(k) = k**beta by default (any nondecreasing, positive function of
+    k >= 1, vectorised), product weights `weights` (gamma_j, default 1) and order weights
+    `order_weights` = (Gamma_1, ..., Gamma_d) (default 1; Gamma_q = 0 excludes q nonzero entries). Then
+    r(h_1, ..., h_k, 0, ..., 0) = r(h_1, ..., h_k), which is what the recursive construction needs. Examples:
+      combine="prod", cost=k^(2 omega): the weighted hyperbolic cross of weighted Korobov spaces, with product,
+          order-dependent or POD weights rho_u = Gamma_{|u|} prod_{j in u} gamma_j;
+      combine="sum", cost=k: weighted total degree (weighted degree of exactness);
+      combine="max": weighted box (hyperrectangle).
+    Built coordinate by coordinate (work proportional to the size of the set, not (2m+1)^d). Returns an
+    ExplicitIndexSet, modes sorted by r (ties lexicographic), with the radii as attribute `radii`."""
+    weights = [1.0] * n_dim if weights is None else [float(w) for w in weights]
+    if len(weights) != n_dim:
+        raise ValueError("weights must have length n_dim")
+    if combine not in ("prod", "sum", "max"):
+        raise ValueError(combine)
+    cost = (lambda k: k ** beta) if cost is None else cost
+    neutral = 1.0 if combine == "prod" else 0.0
+    gmax = 1.0 if order_weights is None else max(1.0, max(float(g) for g in order_weights))
+    # the largest |h_j| that can occur: a single coordinate with all others 0 (for "prod" the others may also
+    # contribute factors < 1 when weights > 1: take that into account)
+    others = 1.0
+    if combine == "prod":
+        c1 = float(cost(torch.ones(1, dtype=torch.float64))[0])
+        others = min(1.0, c1 / max(weights)) ** (n_dim - 1)
+    k_max = 0
+    for k in range(1, max_value + 1):
+        ck = float(cost(torch.tensor([float(k)], dtype=torch.float64))[0])
+        if ck / max(weights) * (others if combine == "prod" else 1.0) > radius * gmax * (1 + 1e-9):
+            break
+        k_max = k
+    else:
+        raise ValueError("the cost does not grow beyond the radius: no finite index set")
+    values = torch.arange(-k_max, k_max + 1, dtype=torch.long)
+    abs_v = torch.abs(values).to(torch.float64)
+    c = cost(torch.where(abs_v == 0, torch.ones_like(abs_v), abs_v))
+    factors = [torch.where(abs_v == 0, torch.full_like(abs_v, neutral), c / w) for w in weights]
+    cand = _recursive_candidates(radius, values, factors, combine, order_weights)
+    # the exact criterion
+    idx = cand + k_max
+    f = torch.stack([factors[j][idx[:, j]] for j in range(n_dim)], dim=1) if n_dim else torch.zeros(len(cand), 0)
+    r = {"prod": lambda t: t.prod(dim=1), "sum": lambda t: t.sum(dim=1), "max": lambda t: t.amax(dim=1)}[combine](f)
+    if order_weights is not None:
+        gamma = torch.as_tensor((1.0,) + tuple(float(g) for g in order_weights) + (0.0,) * n_dim,
+                                dtype=torch.float64)[: n_dim + 1]
+        g = gamma[(cand != 0).sum(dim=1)]
+        r = torch.where(g > 0, r / torch.where(g > 0, g, torch.ones_like(g)), torch.full_like(r, float("inf")))
+    keep = r <= radius
+    cand, r = cand[keep], r[keep]
+    order = torch.sort(r, stable=True).indices                 # by radius; ties keep the lexicographic order
+    out = ExplicitIndexSet(cand[order])
+    out.radii = r[order]
+    return out

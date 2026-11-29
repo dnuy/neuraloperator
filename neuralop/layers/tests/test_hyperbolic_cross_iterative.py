@@ -98,3 +98,60 @@ def test_high_dimension_is_feasible():
     sub = HyperbolicCrossIndexSet(81, 3, beta=2.0).modes()
     in_first3 = m[(m[:, 3:] == 0).all(dim=1)][:, :3]
     assert {tuple(r) for r in in_first3.tolist()} == {tuple(r) for r in sub.tolist()}
+
+
+# ----------------------------------------------------------------------------- order-dependent and POD weights
+def brute_force_pod(radius, n_dim, weights, beta, order_weights):
+    """reference by brute force: {k : prod_{j in supp k} |k_j|^beta / weights[j] / Gamma_{|supp k|} <= radius}"""
+    gamma = [1.0] + list(order_weights) + [0.0] * (n_dim - len(order_weights))
+    m = ceil((radius * max(weights) * max(1.0, max(order_weights))) ** (1 / beta))
+    r = torch.arange(-m, m + 1)
+    k = torch.stack(torch.meshgrid(*[r] * n_dim, indexing="ij"), -1).reshape(-1, n_dim)
+    a = k.abs().to(torch.float64)
+    f = torch.where(a == 0, torch.ones_like(a), a ** beta / torch.as_tensor(weights, dtype=torch.float64))
+    g = torch.as_tensor(gamma, dtype=torch.float64)[(k != 0).sum(1)]
+    keep = (g > 0) & (f.prod(1) <= radius * g * (1 + 1e-12))
+    return {tuple(row) for row in k[keep].tolist()}
+
+
+def test_order_weights_one_equals_product_weights():
+    for w, b, r in [([1.0, 1.0, 1.0], 2.0, 25), ([1.0, 0.5, 0.25], 1.0, 9), ([2.0, 1.0], 2.0, 30.5)]:
+        a = HyperbolicCrossIndexSet(r, len(w), weights=w, beta=b)
+        o = HyperbolicCrossIndexSet(r, len(w), weights=w, beta=b, order_weights=[1.0] * len(w))
+        assert torch.equal(a.modes(), o.modes()) and a.radius_starts == o.radius_starts
+
+
+POD = [([1.0, 1.0, 1.0], 2.0, 25, [1.0, 0.5, 0.1]),           # order-dependent, decreasing
+       ([1.0, 1.0, 1.0], 2.0, 25, [2.0, 1.0, 0.0]),           # Gamma_1 > 1 (larger single coordinates), order <= 2
+       ([1.0, 0.5, 0.25, 0.125], 2.0, 16, [1.0, 0.3, 0.1, 0.05]),   # POD
+       ([1.0, 1.0, 1.0, 1.0], 1.0, 9, [1.0, 1.0]),            # interaction order <= 2 (missing orders excluded)
+       ([0.7, 1.3], 1.0, 12, [1.5, 0.4])]
+
+
+@pytest.mark.parametrize("weights,beta,radius,order_weights", POD)
+def test_pod_weights_against_brute_force(weights, beta, radius, order_weights):
+    s = HyperbolicCrossIndexSet(radius, len(weights), weights=weights, beta=beta, order_weights=order_weights)
+    m = s.modes()
+    assert len(torch.unique(m, dim=0)) == len(m)
+    assert {tuple(row) for row in m.tolist()} == brute_force_pod(radius, len(weights), weights, beta, order_weights)
+    # blocks by integer radius are consistent with the order-weighted radius
+    gamma = torch.as_tensor([1.0] + list(s.order_weights), dtype=torch.float64)
+    a = m.abs().to(torch.float64)
+    rad = torch.where(a == 0, torch.ones_like(a), a ** beta / torch.as_tensor(weights, dtype=torch.float64)).prod(1)
+    rad = rad / gamma[(m != 0).sum(1)]
+    for q in range(len(s.radius_starts) - 1):
+        blk = rad[s.radius_starts[q]:s.radius_starts[q + 1]]
+        assert bool((torch.ceil(blk) == q).all())
+
+
+def test_interaction_order_bound_in_high_dimension():
+    """d = 30, gamma_j = 1, Gamma = (1, 1, 0, ...): at most 2 nonzero coordinates; count against the formula
+    #{q=1} = d * 2 * a1,  #{q=2} = C(d,2) * 4 * a2,  a1 = #{k >= 1 : k^beta <= R},  a2 = #{(k,l) >= 1 : (kl)^beta <= R}"""
+    from math import comb
+    d, beta, R = 30, 2.0, 81
+    s = HyperbolicCrossIndexSet(R, d, beta=beta, order_weights=[1.0, 1.0])
+    m = s.modes()
+    a1 = sum(1 for k in range(1, 10) if k ** beta <= R)
+    a2 = sum(1 for k in range(1, 10) for l in range(1, 10) if (k * l) ** beta <= R)
+    assert len(m) == 1 + d * 2 * a1 + comb(d, 2) * 4 * a2
+    assert int((m != 0).sum(1).max()) == 2
